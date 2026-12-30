@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
 import { execFileSync, spawn, spawnSync } from 'node:child_process';
-import { mkdtempSync, readFileSync, writeFileSync, existsSync, mkdirSync } from 'node:fs';
+import { mkdtempSync, readFileSync, writeFileSync, existsSync, mkdirSync, unlinkSync } from 'node:fs';
 import { join, resolve, dirname } from 'node:path';
 import { tmpdir } from 'node:os';
 import { fileURLToPath } from 'node:url';
@@ -175,4 +175,32 @@ test('tampered amendment ledger blocks all subsequent official operations', () =
   state.amendments = [{ id: 'AM-1', task: 'QUEUED', fingerprint: 'x', changes: {}, human: 'h', reason: 'r', at: new Date().toISOString(), previous_hash: null, hash: 'tampered' }];
   writeFileSync(path, JSON.stringify(state));
   run(['status', dir], { ok: false });
+});
+
+test('amended equivalent file and directory scopes enforce boundaries through completion', () => {
+  for (const directory of ['./src/', 'src/./', './src']) {
+    const dir = repo(), scope = ['./search.cjs', directory];
+    const file = amendment(dir, { scope });
+    const preview = JSON.parse(run(['task', 'amend', dir, '--id', 'QUEUED', '--file', file]).stdout);
+    run(['task', 'amend', dir, '--id', 'QUEUED', '--file', file, '--apply', '--fingerprint', preview.fingerprint, '--human', 'synthetic-owner', '--reason', 'Fixture only']);
+    assert.deepEqual(readState(dir).tasks.find(task => task.id === 'QUEUED').scope, scope);
+    run(['plan', 'check', dir]);
+    run(['plan', 'approve', dir, '--human', 'synthetic-owner', '--reason', 'Fixture only', '--next', 'ACTIVE']);
+    run(['gate', dir, 'ACTIVE']);
+    run(['task', 'complete', dir, '--id', 'ACTIVE']);
+    mkdirSync(join(dir, 'src'), { recursive: true });
+    writeFileSync(join(dir, 'search.cjs'), 'synthetic file\n');
+    writeFileSync(join(dir, 'src', 'inside.txt'), 'synthetic file\n');
+    mkdirSync(join(dir, 'src-sibling'), { recursive: true });
+    const sibling = join(dir, 'src-sibling', 'outside.txt');
+    writeFileSync(sibling, 'outside scope\n');
+    run(['gate', dir, 'QUEUED']);
+    const rejected = run(['task', 'complete', dir, '--id', 'QUEUED'], { ok: false });
+    assert.match(rejected.stderr, /changes outside task scope: src-sibling\/outside\.txt\s*$/);
+    unlinkSync(sibling);
+    run(['gate', dir, 'QUEUED']);
+    run(['task', 'complete', dir, '--id', 'QUEUED']);
+    assert.equal(readState(dir).tasks.find(task => task.id === 'QUEUED').state, 'done');
+    assert.deepEqual(readState(dir).tasks.find(task => task.id === 'QUEUED').scope, scope);
+  }
 });

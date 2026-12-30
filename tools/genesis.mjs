@@ -534,7 +534,13 @@ function checkScope(repo, task) {
   if (!task.scope?.length || !task.base_manifest) return;
   const current = inputManifest(repo, task.inputs);
   const changed = [...new Set([...Object.keys(current), ...Object.keys(task.base_manifest)])].filter(name => current[name] !== task.base_manifest[name]);
-  const outside = changed.filter(name => !task.scope.some(scope => name === scope || name.startsWith(scope.replace(/\/$/, '') + '/')));
+  const scopes = task.scope.map(scope => {
+    const parts = scope.split('/');
+    if (scope.startsWith('/') || /^[A-Za-z]:/.test(scope) || parts.includes('..')) return scope;
+    const normalized = parts.filter(part => part && part !== '.').join('/');
+    return normalized || scope;
+  });
+  const outside = changed.filter(name => !scopes.some(scope => name === scope || name.startsWith(scope.replace(/\/$/, '') + '/')));
   if (outside.length) throw new Error(`changes outside task scope: ${outside.join(', ')}`);
 }
 
