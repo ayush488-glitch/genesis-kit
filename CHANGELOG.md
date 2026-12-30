@@ -2,6 +2,11 @@
 
 ## 2.4.0 — Unreleased
 
+- Add `genesis task amend` for never-started queued implementation tasks during specification planning. Preview changes to scope, dependencies, requirements, gates or scenarios before applying them with a fingerprint and human attribution. Effective changes invalidate plan approval and require a new check and approval.
+- Validate proof, review preservation, requirement coverage and dependencies before applying. Bind previews to exact state, SPEC and input bytes and verifier identity. Record amendments in a hash-chained ledger alongside the atomic state update; legacy records and hash serialization remain compatible.
+- Bound and validate amendment JSON and reject unsafe paths. Previews perform no writes; effective no-ops preserve state and approvals. Add regression coverage for stale previews, malformed inputs, dependency cycles, approval bypass, protected paths and concurrent writers.
+- Use one Genesis version for all writers during upgrades. Windows replacement behavior depends on filesystem semantics and needs verification on the target filesystem.
+
 - Add `tools/session-audit.mjs`, which measures real sessions from local Claude Code and Codex transcripts: human turns, interruptions, refused tool calls, tool calls and errors, Genesis commands run, approvals the agent recorded itself, papercuts filed, checkpoints and linked pull requests. It prints counts and identifiers only. It exists so a change to the harness can be judged against what happened rather than against how the change reads.
 
 - Let agents report friction they worked around. `genesis trace <repo> --event papercut --message "tried ...; expected ...; got ...; fix ..."` records a local, redacted event, and `genesis trace <repo> --list [NAME]` prints recorded events. The operating contract, the skill and the kickoff ask for a papercut whenever a command, documented flag or instruction does not behave as documented. Agents were absorbing such failures silently, so the same turns were lost again in the next session and the defect never reached the owner.

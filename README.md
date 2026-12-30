@@ -101,6 +101,29 @@ HTML file, preserves filters and navigation across refreshes, and adapts to narr
 buttons **copy CLI commands**; they do not execute commands or approve work. Rerun
 `genesis dashboard` after external source changes to recompute evidence freshness.
 
+## Amend an unstarted task
+
+Planning changes can make a queued task's scope, dependencies or acceptance checks outdated. Use an amendment to update the contract while preserving its review requirements and history. Only never-started queued implementation tasks in a specification workflow are eligible. Planning must have an unchanged approved SPEC, no active task or execution authorization, and no running worker, gate or experiment.
+
+Create a repository-contained JSON file with a nonempty `changes` object and `version: 1`. Only `scope`, `dependencies`, `requirements`, `gates` and `scenarios` may change. The task ID, lifecycle, evidence, risk and human-review policy cannot be changed. Existing manual-review definitions must be preserved.
+
+For example, save this as `amendment.json`.
+
+```json
+{"version":1,"changes":{"scope":["src/feature"]}}
+```
+
+```sh
+genesis task amend . --id TASK-1 --from amendment.json --dry-run
+genesis task amend . --id TASK-1 --from amendment.json --apply --expect FINGERPRINT --human REVIEWER --reason "approved change"
+```
+
+Review the preview's field changes, hashes and requirement coverage before applying its fingerprint. The preview writes nothing. Apply checks the fingerprint again under the writer lock and rejects stale inputs. An effective change clears the live plan check and approval. Run `genesis plan check .` and obtain fresh human approval with `genesis plan approve . --human NAME --reason TEXT` before execution. A no-op leaves state and approval unchanged.
+
+Input must be strict UTF-8 JSON, at most 64 KiB and 64 nesting levels. Unsafe paths, symbolic links and junctions reject. The plan must retain mandatory executable proof, valid dependencies and full approved requirement coverage.
+
+The canonical state and amendment record are replaced together. The ledger records before/after contracts and hashes, input/state/SPEC digests, verifier identity, attribution and superseded approval references. It checks integrity without authenticating the caller or preventing a privileged editor from rebuilding or truncating history. Use one Genesis version for all writers during upgrades, since mixed versions may disagree on rules or fingerprints.
+
 ## Query the index
 
 The index is not only drawn, it is asked. Every answer carries where it came from.
