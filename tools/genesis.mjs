@@ -534,13 +534,17 @@ function checkScope(repo, task) {
   if (!task.scope?.length || !task.base_manifest) return;
   const current = inputManifest(repo, task.inputs);
   const changed = [...new Set([...Object.keys(current), ...Object.keys(task.base_manifest)])].filter(name => current[name] !== task.base_manifest[name]);
-  const scopes = task.scope.map(scope => {
+  const normalizeScopePath = scope => {
     const parts = scope.split('/');
     if (scope.startsWith('/') || /^[A-Za-z]:/.test(scope) || parts.includes('..')) return scope;
     const normalized = parts.filter(part => part && part !== '.').join('/');
     return normalized || scope;
+  };
+  const scopes = task.scope.map(normalizeScopePath);
+  const outside = changed.filter(name => {
+    const comparable = normalizeScopePath(name);
+    return !scopes.some(scope => comparable === scope || comparable.startsWith(scope.replace(/\/$/, '') + '/'));
   });
-  const outside = changed.filter(name => !scopes.some(scope => name === scope || name.startsWith(scope.replace(/\/$/, '') + '/')));
   if (outside.length) throw new Error(`changes outside task scope: ${outside.join(', ')}`);
 }
 
@@ -765,7 +769,7 @@ function specTemplate(state) {
 function startNewProduct(repo, state) {
   if (state.workflow) throw new Error('a workflow is already active');
   if (state.tasks.some((task) => task.id === 'SPEC-1')) throw new Error('task SPEC-1 already exists; cannot start specification workflow');
-  const path = join(repo, 'SPEC.md');
+  const path = governancePath(repo, 'SPEC.md');
   if (existsSync(path)) throw new Error(`${path} already exists; refusing to overwrite`);
   state.workflow = { type: 'new-product', started_at: now(), spec_check: null, plan_check: null, plan_approval: null };
   state.artifacts.push({ id: 'SPEC-1', type: 'specification', path: 'SPEC.md', status: 'draft', requirements: [], source_hash: null, approval: null });
@@ -804,9 +808,8 @@ function seed(repo, options, mode, discovery = null) {
   const state = newState(repo, options, mode, discovery);
   const workflow = options.workflow === true ? null : options.workflow;
   if (workflow && !WORKFLOWS.has(workflow)) throw new Error(`unsupported workflow: ${workflow}`);
-  if (workflow && existsSync(join(repo, 'SPEC.md'))) throw new Error(`${join(repo, 'SPEC.md')} already exists; refusing to overwrite`);
-  ensureGovernanceDirectory(repo, '.genesis');
   if (workflow) startNewProduct(repo, state);
+  ensureGovernanceDirectory(repo, '.genesis');
   saveState(repo, state, `project.${mode}`, { project: state.project.name });
   return state;
 }
@@ -1359,7 +1362,15 @@ function amendmentJson(bytes) {
 function amendmentInput(repo, options, taskId) {
   const file = options.file || options.amendment;
   if (typeof file !== 'string' || !file.trim()) throw new Error('task amend requires --file JSON');
-  const path = amendmentPath(repo, isAbsolute(file) ? relative(resolve(repo), resolve(file)).split(sep).join('/') : file);
+  let name = file;
+  if (isAbsolute(file)) {
+    if (file.split(/[\\/]/).includes('..')) throw new Error(`unsafe amendment repository path: ${file}`);
+    const target = resolve(file), physical = repositoryRoot(repo);
+    const physicalRelative = relative(physical, target);
+    const withinPhysical = !isAbsolute(physicalRelative) && physicalRelative !== '..' && !physicalRelative.startsWith(`..${sep}`);
+    name = (withinPhysical ? physicalRelative : relative(resolve(repo), target)).split(sep).join('/');
+  }
+  const path = amendmentPath(repo, name);
   if (!lstatSync(path).isFile()) throw new Error('amendment input must be a regular file');
   const fd = openSync(path, 'r'), buffer = Buffer.alloc(65537);
   let used = 0;
@@ -1412,7 +1423,7 @@ function amendmentStringArray(value, name) {
   if (!Array.isArray(value) || value.some(item => typeof item !== 'string' || !item.trim())) throw new Error(`amendment ${name} must be an array of non-empty strings`);
 }
 
-function validateAmendedTask(candidate) {
+function validateAmendedTask(candidate, original = null) {
   if (typeof candidate.outcome !== 'string' || !candidate.outcome.trim() || typeof candidate.next_action !== 'string' || !candidate.next_action.trim()) throw new Error('amendment outcome and next_action must be non-empty strings');
   for (const name of ['scope', 'dependencies', 'requirements', 'inputs', 'environment']) amendmentStringArray(candidate[name], name);
   for (const name of ['requirements', 'dependencies']) {
@@ -1427,8 +1438,12 @@ function validateAmendedTask(candidate) {
   if (!candidate.gates.some(gate => gate.command && gate.mandatory)) throw new Error('amendment requires a mandatory executable gate');
   if (candidate.risk !== 'low' && !candidate.gates.some(gate => gate.id === 'independent-review' && gate.kind === 'review' && gate.mandatory)) throw new Error('amendment requires mandatory independent review for non-low risk');
   const scenarioFields = ['id', 'actor', 'scope', 'environment', 'duration', 'observable', 'gate'];
+  const previousScenarios = new Map((Array.isArray(original?.scenarios) ? original.scenarios : [])
+    .filter(scenario => scenario && typeof scenario === 'object' && !Array.isArray(scenario) && typeof scenario.id === 'string')
+    .map(scenario => [scenario.id, scenario]));
   if (!Array.isArray(candidate.scenarios) || candidate.scenarios.some(scenario => !scenario || typeof scenario !== 'object' || Array.isArray(scenario) ||
-    Object.keys(scenario).some(key => !scenarioFields.includes(key)) || !SAFE_ID.test(scenario.id) ||
+    (!isDeepStrictEqual(previousScenarios.get(scenario.id), scenario) &&
+      (Object.keys(scenario).some(key => !scenarioFields.includes(key)) || !SAFE_ID.test(scenario.id))) ||
     !scenarioFields.every(key => typeof scenario[key] === 'string' && scenario[key].trim()) ||
     !candidate.gates.some(gate => gate.id === scenario.gate && gate.command && gate.mandatory))) throw new Error('amendment scenarios require complete fields and a mandatory executable gate');
   if (new Set(candidate.scenarios.map(scenario => scenario.id)).size !== candidate.scenarios.length) throw new Error('duplicate scenario id');
@@ -1459,7 +1474,7 @@ function amendmentPreview(repo, state, task, input, canonicalBytes) {
   if (task.state !== 'queued' || task.base_manifest || state.attempts.some(attempt => attempt.task === task.id) ||
     (state.controls || []).some(control => control.task === task.id) || task.gates.some(gate => gate.evidence || gate.status !== 'pending')) throw new Error('only an unstarted queued task may be amended');
   if (candidate.state !== task.state || candidate.id !== task.id || candidate.created_at !== task.created_at || candidate.base_manifest !== task.base_manifest) throw new Error('amendment cannot change task identity, state or base manifest');
-  validateAmendedTask(candidate);
+  validateAmendedTask(candidate, task);
   const priorReviews = task.gates.filter(gate => !gate.command);
   const nextReviews = candidate.gates.filter(gate => !gate.command);
   const definition = gate => JSON.stringify(Object.fromEntries(Object.entries(gate).filter(([key]) => key !== 'status' && key !== 'evidence').sort(([a], [b]) => a.localeCompare(b))));
@@ -1467,7 +1482,7 @@ function amendmentPreview(repo, state, task, input, canonicalBytes) {
   for (const path of [...(candidate.scope || []), ...(candidate.inputs || [])]) amendmentPath(repo, path);
   const next = { ...state, tasks: state.tasks.map(item => item.id === task.id ? candidate : item) };
   validateState(next);
-  for (const item of next.tasks.filter(item => item.id !== 'SPEC-1' && !['done', 'rejected'].includes(item.state))) validateAmendedTask(amendedTask(item, {}));
+  for (const item of next.tasks.filter(item => item.id !== 'SPEC-1' && item.id !== task.id && !['done', 'rejected'].includes(item.state))) validateAmendedTask(amendedTask(item, {}), item);
   const plan = planProblems(repo, next, spec);
   if (plan.problems.length) throw new Error(`amended plan is incomplete; ${plan.problems.join(', ')}`);
   const satisfiable = new Map();

@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
 import { fork, spawnSync } from 'node:child_process';
-import { appendFileSync, constants, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
+import { constants, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
 import { dirname, join, relative, resolve } from 'node:path';
 import { tmpdir } from 'node:os';
 import { fileURLToPath } from 'node:url';
@@ -111,13 +111,31 @@ for (const [name, invalid] of [
   writeFileSync(r.file, Buffer.concat([Buffer.from('{"task":"TARGET","changes":{"scope":["'), Buffer.from(invalid), Buffer.from('"]}}')]));
   rejected(r);
 });
-test('M1 enforces 64 KiB limit before unbounded reads and accepts exactly 64 KiB', () => {
-  const r = fixture(), body = readFileSync(r.file);
-  writeFileSync(r.file, Buffer.concat([body, Buffer.alloc(65536 - body.length, 32)]));
-  assert.equal(run(r).status, 0);
-  appendFileSync(r.file, ' ');
-  const out = rejected(r, args(r), { audit: true });
-  assert.ok(out.events.filter(e => e.op === 'readSync' && e.path === r.file).every(e => e.length <= 65537));
+test('M1 bounds amendment reads below, at and above 64 KiB', () => {
+  const r = fixture(), body = readFileSync(r.file), limit = 65536;
+  for (const size of [limit - 1, limit, limit + 1]) {
+    writeFileSync(r.file, Buffer.concat([body, Buffer.alloc(size - body.length, 32)]));
+    const out = size > limit ? rejected(r, args(r), { audit: true }) : run(r, args(r), { audit: true });
+    const inputReads = out.events.filter(e => e.path === r.file && ['readFileSync', 'readSync'].includes(e.op));
+    assert.deepEqual(inputReads.filter(e => e.op === 'readFileSync'), [], `unbounded read at ${size}`);
+    if (size > limit) {
+      assert.notEqual(out.status, 0);
+      assert.match(out.stderr, /64 KiB/);
+      assert.deepEqual(inputReads, [], 'oversized input must not be read');
+      continue;
+    }
+    assert.equal(out.status, 0, out.stderr);
+    assert.ok(inputReads.length > 0, 'accepted input must be read through readSync');
+    let total = 0;
+    for (const read of inputReads) {
+      assert.ok(Number.isInteger(read.requestedLength) && read.requestedLength > 0 && read.requestedLength <= limit + 1 - total,
+        `invalid requested length: ${JSON.stringify(read)}`);
+      assert.ok(Number.isInteger(read.actualLength) && read.actualLength >= 0 && read.actualLength <= read.requestedLength,
+        `invalid actual length: ${JSON.stringify(read)}`);
+      total += read.actualLength;
+    }
+    assert.equal(total, size);
+  }
 });
 for (const field of ['outcome', 'inputs', 'environment', 'next_action']) test(`M1 rejects forbidden changes.${field}`, () => {
   const r = fixture(); patch(r, { [field]: ['inputs', 'environment'].includes(field) ? ['app.txt'] : 'changed' }); rejected(r);

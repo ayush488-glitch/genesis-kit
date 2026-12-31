@@ -376,3 +376,75 @@ test('NF3 valid internal specification path remains accepted', () => {
   assert.equal(out.status, 0, out.stderr);
   assert.equal(JSON.parse(out.stdout).task, 'TARGET');
 });
+for (const aliasRoot of [false, true]) {
+  for (const mode of ['init', 'start']) test(`SPEC workflow ${mode} works through ${aliasRoot ? 'root alias' : 'physical root'}`, () => {
+    const dir = mkdtempSync(join(base, 'fixtures', 'workflow-'));
+    const repo = aliasRoot ? `${dir}-alias` : dir;
+    if (aliasRoot) directoryLink(dir, repo);
+    if (mode === 'start') {
+      const initial = run({}, ['init', repo]);
+      assert.equal(initial.status, 0, initial.stderr);
+    }
+    const out = run({}, mode === 'init' ? ['init', repo, '--workflow', 'new-product'] : ['spec', 'start', repo]);
+    assert.equal(out.status, 0, out.stderr);
+    assert.ok(existsSync(join(dir, 'SPEC.md')));
+    const project = JSON.parse(readFileSync(join(dir, '.genesis', 'project.json')));
+    assert.equal(project.workflow.type, 'new-product');
+    assert.equal(project.artifacts.find(item => item.id === 'SPEC-1').path, 'SPEC.md');
+  });
+}
+
+for (const mode of ['init', 'start']) test(`SPEC workflow ${mode} rejects a redirected destination`, () => {
+  const dir = mkdtempSync(join(base, 'fixtures', 'workflow-redirect-'));
+  const alias = `${dir}-alias`, outside = mkdtempSync(join(base, 'outside-workflow-'));
+  directoryLink(dir, alias);
+  if (mode === 'start') {
+    const initial = run({}, ['init', alias]);
+    assert.equal(initial.status, 0, initial.stderr);
+  }
+  const before = mode === 'start' ? readFileSync(join(dir, '.genesis', 'project.json')) : null;
+  directoryLink(outside, join(dir, 'SPEC.md'));
+  const out = run({}, mode === 'init' ? ['init', alias, '--workflow', 'new-product'] : ['spec', 'start', alias]);
+  assert.notEqual(out.status, 0);
+  assert.deepEqual(readdirSync(outside), []);
+  if (before) assert.deepEqual(readFileSync(join(dir, '.genesis', 'project.json')), before);
+  else assert.equal(existsSync(join(dir, '.genesis')), false);
+});
+
+for (const spelling of ['relative', 'physical absolute', 'alias absolute']) {
+  test(`amendment ${spelling} input works through a root alias in preview and apply`, () => {
+    const r = fixture(), alias = `${r.dir}-alias`;
+    directoryLink(r.dir, alias);
+    const input = spelling === 'relative' ? 'amendment.json' : spelling === 'physical absolute' ? r.file : join(alias, 'amendment.json');
+    const args = ['task', 'amend', alias, '--id', 'TARGET', '--from', input];
+    const before = bytes(r), p = run(r, args);
+    assert.equal(p.status, 0, p.stderr);
+    assert.deepEqual(bytes(r), before);
+    const out = run(r, [...args, '--apply', '--expect', JSON.parse(p.stdout).fingerprint,
+      '--human', 'synthetic-owner', '--reason', 'Synthetic regression only']);
+    assert.equal(out.status, 0, out.stderr);
+    assert.deepEqual(state(r).tasks[0].scope, ['next.txt']);
+    assert.equal(state(r).amendments.length, 1);
+  });
+}
+
+test('amendment paths through a root alias reject traversal, outside paths and redirected descendants', () => {
+  const r = fixture(), alias = `${r.dir}-alias`, outside = mkdtempSync(join(base, 'outside-amend-'));
+  directoryLink(r.dir, alias);
+  const external = join(outside, 'amendment.json');
+  writeFileSync(external, readFileSync(r.file));
+  directoryLink(outside, join(r.dir, 'redirect'));
+  const good = run(r, ['task', 'amend', alias, '--id', 'TARGET', '--from', 'amendment.json']);
+  assert.equal(good.status, 0, good.stderr);
+  const fp = JSON.parse(good.stdout).fingerprint, before = bytes(r);
+  for (const input of ['../amendment.json', `${r.dir}${sep}..${sep}${basename(r.dir)}${sep}amendment.json`,
+    external, 'redirect/amendment.json', join(alias, 'redirect', 'amendment.json'), join(r.dir, 'redirect', 'amendment.json')]) {
+    const args = ['task', 'amend', alias, '--id', 'TARGET', '--from', input];
+    for (const command of [args, [...args, '--apply', '--expect', fp, '--human', 'synthetic-owner', '--reason', 'Synthetic regression only']]) {
+      const out = run(r, command);
+      assert.notEqual(out.status, 0, `accepted ${input}`);
+      assert.deepEqual(bytes(r), before);
+    }
+  }
+  assert.equal(readFileSync(external, 'utf8'), readFileSync(r.file, 'utf8'));
+});

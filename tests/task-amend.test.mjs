@@ -11,7 +11,7 @@ const root = resolve(dirname(fileURLToPath(import.meta.url)), '..');
 const cli = join(root, 'tools', 'genesis.mjs');
 const fixtures = join(tmpdir(), 'genesis-task-amend-focused');
 mkdirSync(fixtures, { recursive: true });
-function repo() {
+function repo(input = null) {
   const dir = mkdtempSync(join(fixtures, 'genesis-amend-'));
   execFileSync('git', ['init', '-q'], { cwd: dir });
   execFileSync('git', ['config', 'user.email', 'test@example.test'], { cwd: dir });
@@ -32,7 +32,7 @@ function repo() {
   state.lifecycle = { phase: 'planning', status: 'active', active_task: null, next_action: 'Plan' };
   writeFileSync(join(dir, '.genesis', 'project.json'), JSON.stringify(state));
   run(['task', 'add', dir, '--id', 'ACTIVE', '--requirement', 'FR-1', '--gate', 'proof:node -e "process.exit(0)"']);
-  run(['task', 'add', dir, '--id', 'QUEUED', '--depends', 'ACTIVE', '--requirement', 'NFR-1', '--requirement', 'AC-1', '--outcome', 'old', '--gate', 'proof:node -e "process.exit(0)"']);
+  run(['task', 'add', dir, '--id', 'QUEUED', '--depends', 'ACTIVE', '--requirement', 'NFR-1', '--requirement', 'AC-1', '--outcome', 'old', '--gate', 'proof:node -e "process.exit(0)"', ...(input ? ['--input', input] : [])]);
   return dir;
 }
 function run(args, { ok = true } = {}) {
@@ -178,7 +178,7 @@ test('tampered amendment ledger blocks all subsequent official operations', () =
 });
 
 test('amended equivalent file and directory scopes enforce boundaries through completion', () => {
-  for (const directory of ['./src/', 'src/./', './src']) {
+  for (const directory of ['./src/', 'src/./', './src', 'src//./']) {
     const dir = repo(), scope = ['./search.cjs', directory];
     const file = amendment(dir, { scope });
     const preview = JSON.parse(run(['task', 'amend', dir, '--id', 'QUEUED', '--file', file]).stdout);
@@ -203,4 +203,67 @@ test('amended equivalent file and directory scopes enforce boundaries through co
     assert.equal(readState(dir).tasks.find(task => task.id === 'QUEUED').state, 'done');
     assert.deepEqual(readState(dir).tasks.find(task => task.id === 'QUEUED').scope, scope);
   }
+});
+
+for (const input of ['src/schema.json', './src/schema.json']) test(`completion compares manifest input ${input} with src scope`, () => {
+  const dir = repo(input), scope = ['src'];
+  mkdirSync(join(dir, 'src'), { recursive: true });
+  const schema = join(dir, 'src', 'schema.json');
+  writeFileSync(schema, 'before');
+  const file = amendment(dir, { scope });
+  const preview = JSON.parse(run(['task', 'amend', dir, '--id', 'QUEUED', '--file', file]).stdout);
+  run(['task', 'amend', dir, '--id', 'QUEUED', '--file', file, '--apply', '--fingerprint', preview.fingerprint, '--human', 'owner', '--reason', 'fixture']);
+  const ledger = readState(dir).amendments;
+  run(['plan', 'check', dir]);
+  run(['plan', 'approve', dir, '--human', 'owner', '--reason', 'fixture', '--next', 'ACTIVE']);
+  run(['gate', dir, 'ACTIVE']);
+  run(['task', 'complete', dir, '--id', 'ACTIVE']);
+  const base = readState(dir).tasks.find(task => task.id === 'QUEUED').base_manifest;
+  assert.ok(Object.hasOwn(base, input));
+  writeFileSync(schema, 'after');
+  run(['gate', dir, 'QUEUED']);
+  run(['task', 'complete', dir, '--id', 'QUEUED']);
+  const after = readState(dir), task = after.tasks.find(item => item.id === 'QUEUED');
+  assert.deepEqual(task.scope, scope);
+  assert.deepEqual(task.inputs, [input]);
+  assert.deepEqual(task.base_manifest, base);
+  assert.deepEqual(after.amendments, ledger);
+});
+
+test('unchanged legacy scenarios accepted by task add survive amendments and ledger reconstruction', () => {
+  const dir = repo();
+  const legacy = { id: 'legacy scenario', actor: 'user', scope: 'src', environment: 'test', duration: 'once', observable: 'works', gate: 'proof', extra: 'preserve' };
+  for (const id of ['LEGACY', 'OTHER']) run(['task', 'add', dir, '--id', id, '--requirement', 'FR-1', '--gate', 'proof:node -e "process.exit(0)"', '--scenario', JSON.stringify(legacy)]);
+  const before = readState(dir), target = before.tasks.find(task => task.id === 'LEGACY'), other = before.tasks.find(task => task.id === 'OTHER');
+  const file = join(dir, 'legacy-amendment.json');
+  const change = changes => writeFileSync(file, JSON.stringify({ task: 'LEGACY', changes }));
+  const apply = () => {
+    const preview = JSON.parse(run(['task', 'amend', dir, '--id', 'LEGACY', '--file', file]).stdout);
+    run(['task', 'amend', dir, '--id', 'LEGACY', '--file', file, '--apply', '--fingerprint', preview.fingerprint, '--human', 'owner', '--reason', 'fixture']);
+  };
+  change({ scope: ['src'], scenarios: [legacy] }); apply();
+  const first = readState(dir);
+  assert.deepEqual(first.tasks.find(task => task.id === 'LEGACY').scenarios, target.scenarios);
+  assert.equal(JSON.stringify(first.tasks.find(task => task.id === 'LEGACY').scenarios), JSON.stringify(target.scenarios));
+  assert.deepEqual(first.tasks.find(task => task.id === 'OTHER'), other);
+  change({ scope: ['src', 'test'] }); apply();
+  const after = readState(dir);
+  assert.deepEqual(after.amendments[0], first.amendments[0]);
+  assert.equal(after.amendments.length, 2);
+  assert.deepEqual(after.tasks.find(task => task.id === 'LEGACY').scenarios, target.scenarios);
+  assert.deepEqual(after.tasks.find(task => task.id === 'OTHER'), other);
+  const spaceId = { id: 'legacy scenario', actor: 'user', scope: 'src', environment: 'test', duration: 'once', observable: 'works', gate: 'proof' };
+  for (const scenarios of [[{ ...legacy, observable: 'changed' }], [spaceId], [{ ...legacy, gate: 'missing' }]]) {
+    change({ scenarios });
+    run(['task', 'amend', dir, '--id', 'LEGACY', '--file', file], { ok: false });
+  }
+  change({ scenarios: [legacy, legacy] });
+  assert.match(run(['task', 'amend', dir, '--id', 'LEGACY', '--file', file], { ok: false }).stderr, /duplicate scenario id/);
+  change({ gates: [{ id: 'other', command: 'node -e \"process.exit(0)\"' }] });
+  assert.match(run(['task', 'amend', dir, '--id', 'LEGACY', '--file', file], { ok: false }).stderr, /scenario.*mandatory executable gate/);
+
+  const unrelated = amendment(dir, { scope: ['other.txt'] });
+  const preview = JSON.parse(run(['task', 'amend', dir, '--id', 'QUEUED', '--file', unrelated]).stdout);
+  run(['task', 'amend', dir, '--id', 'QUEUED', '--file', unrelated, '--apply', '--fingerprint', preview.fingerprint, '--human', 'owner', '--reason', 'fixture']);
+  assert.deepEqual(readState(dir).tasks.find(task => task.id === 'OTHER'), other);
 });

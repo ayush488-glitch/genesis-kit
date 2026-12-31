@@ -1,6 +1,7 @@
 const fs = require('node:fs');
 const cp = require('node:child_process');
 const path = require('node:path');
+const { fileURLToPath } = require('node:url');
 const { syncBuiltinESMExports } = require('node:module');
 const names = ['appendFileSync', 'writeSync', 'readSync', 'readFileSync', 'writeFileSync', 'openSync', 'closeSync',
   'mkdirSync', 'renameSync', 'unlinkSync', 'rmSync', 'readdirSync', 'lstatSync', 'statSync', 'realpathSync',
@@ -27,10 +28,18 @@ function temporary(value) { return /\/\.genesis\/project\.json\..+\.tmp$/.test(S
 for (const name of names) {
   if (['fsyncSync', 'writeSync'].includes(name)) continue;
   fs[name] = function(arg, ...args) {
-    const target = typeof arg === 'number' ? fds.get(arg) || '<fd:' + arg + '>' : String(arg);
-    log({ op: name, path: target, ...(name === 'openSync' ? { flags: args[0] } : {}) });
+    const target = typeof arg === 'number' ? fds.get(arg) || '<fd:' + arg + '>' : arg instanceof URL ? fileURLToPath(arg) : String(arg);
+    const event = { op: name, path: target, ...(name === 'openSync' ? { flags: args[0] } : {}) };
+    if (name === 'readSync') {
+      const options = typeof args[1] === 'object' && args[1] !== null ? args[1] : null;
+      const offset = options?.offset ?? (options ? 0 : args[1]) ?? 0;
+      event.requestedLength = options?.length ?? (options ? args[0].byteLength - offset : args[2]) ?? args[0].byteLength - offset;
+    } else log(event);
     if (process.env.TASK_AMEND_PROTECTED && inside(process.env.TASK_AMEND_PROTECTED, target) &&
-      ['readFileSync', 'readSync', 'readdirSync', 'openSync'].includes(name)) throw new Error('AUDIT_PROTECTED_CONTENT');
+      ['readFileSync', 'readSync', 'readdirSync', 'openSync'].includes(name)) {
+      if (name === 'readSync') log(event);
+      throw new Error('AUDIT_PROTECTED_CONTENT');
+    }
     if (name === 'rmSync' && String(target).endsWith('.lock')) fault('lock-cleanup');
     if (name === 'openSync' && temporary(target)) fault('create');
     if (name === 'writeFileSync' && temporary(target)) fault('write');
@@ -43,6 +52,7 @@ for (const name of names) {
       }
     }
     const result = original[name].call(this, arg, ...args);
+    if (name === 'readSync') log({ ...event, actualLength: result });
     if (name === 'openSync') fds.set(result, target);
     if (name === 'closeSync') {
       fds.delete(arg);
