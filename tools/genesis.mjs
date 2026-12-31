@@ -3,10 +3,11 @@
 import { createHash, randomUUID } from 'node:crypto';
 import { execFileSync, spawnSync, spawn } from 'node:child_process';
 import {
-  appendFileSync, existsSync, mkdirSync, readFileSync, readdirSync, renameSync,
-  lstatSync, statSync, writeFileSync, readlinkSync, realpathSync, rmSync, cpSync, mkdtempSync,
+  constants, existsSync, mkdirSync, readFileSync, readdirSync, renameSync,
+  lstatSync, statSync, writeFileSync, readlinkSync, realpathSync, rmSync, cpSync, mkdtempSync, openSync, closeSync, fsyncSync, unlinkSync, fstatSync, readSync,
 } from 'node:fs';
-import { basename, dirname, join, relative, resolve, sep } from 'node:path';
+import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
+import { isDeepStrictEqual, TextDecoder } from 'node:util';
 import { fileURLToPath } from 'node:url';
 import { boundary, defines, loadGraph, symptoms } from './query.mjs';
 import { tmpdir } from 'node:os';
@@ -55,15 +56,160 @@ function now() {
   return new Date().toISOString();
 }
 
-function atomicWrite(path, content) {
-  mkdirSync(dirname(path), { recursive: true });
-  const temp = `${path}.${process.pid}.${randomUUID()}.tmp`;
-  writeFileSync(temp, content);
-  renameSync(temp, path);
+const WRITER_LOCK = '.genesis-writer.lock';
+const lockedRepositories = new Map();
+
+function repositoryRoot(repo) {
+  const root = realpathSync(resolve(repo)), info = statSync(root, { bigint: true });
+  if (!info.isDirectory()) throw new Error(`repository is not a directory: ${repo}`);
+  const locked = lockedRepositories.get(resolve(repo));
+  if (locked && !sameFile(info, locked)) throw new Error(`repository changed while holding writer lock: ${repo}`);
+  return root;
 }
 
-function writeJson(path, value) {
-  atomicWrite(path, `${JSON.stringify(value, null, 2)}\n`);
+function sameFile(a, b) {
+  return a.dev === b.dev && a.ino === b.ino;
+}
+
+function governanceParts(name) {
+  const parts = typeof name === 'string' ? name.split('/') : [];
+  if (typeof name !== 'string' || !name.trim() || name.includes('\0') || name.includes('\\') || name.includes(':') ||
+    isAbsolute(name) || name.startsWith('/') || parts.includes('..') ||
+    parts.some(part => part && part !== '.' && (/[. ]$/.test(part) || /^(?:con|prn|aux|nul|com[1-9]|lpt[1-9])(?:\.|$)/i.test(part)))) {
+    throw new Error(`unsafe governance path: ${name}`);
+  }
+  return parts.filter(part => part && part !== '.');
+}
+
+function governancePath(repo, name, { allowMissing = true } = {}) {
+  const parts = governanceParts(name);
+  const root = repositoryRoot(repo), target = resolve(root, ...parts);
+  const rel = relative(root, target);
+  if (isAbsolute(rel) || rel === '..' || rel.startsWith(`..${sep}`)) throw new Error(`governance path escapes repository: ${name}`);
+  const relativeParts = rel ? rel.split(sep) : [];
+  let current = root;
+  for (const [index, part] of relativeParts.entries()) {
+    current = join(current, part);
+    let info;
+    try { info = lstatSync(current); }
+    catch (error) {
+      if (error.code === 'ENOENT' && allowMissing) break;
+      throw error;
+    }
+    if (info.isSymbolicLink()) throw new Error(`governance path contains a symbolic link or junction: ${name}`);
+    if (index < relativeParts.length - 1 && !info.isDirectory()) throw new Error(`governance path parent is not a directory: ${name}`);
+    const physical = realpathSync(current), physicalRel = relative(root, physical);
+    if (isAbsolute(physicalRel) || physicalRel === '..' || physicalRel.startsWith(`..${sep}`)) {
+      throw new Error(`governance path escapes repository: ${name}`);
+    }
+  }
+  return target;
+}
+
+function revalidateGovernancePath(repo, path, options) {
+  const root = repositoryRoot(repo), rel = relative(root, resolve(path)).split(sep).join('/');
+  return governancePath(repo, rel, options);
+}
+
+function regularFile(path, allowMissing = false) {
+  const info = lstatSync(path, { bigint: true, throwIfNoEntry: !allowMissing });
+  if (info && !info.isFile()) throw new Error(`governance path is not a regular file: ${path}`);
+  return info;
+}
+
+function checkGovernedFile(repo, path, expected) {
+  revalidateGovernancePath(repo, path, { allowMissing: false });
+  if (!sameFile(regularFile(path), expected)) throw new Error(`governance file changed: ${path}`);
+}
+
+function ensureGovernanceDirectory(repo, name) {
+  const parts = governanceParts(name);
+  let rel = '';
+  for (const part of parts) {
+    rel = rel ? `${rel}/${part}` : part;
+    const path = governancePath(repo, rel);
+    let info = null;
+    try { info = lstatSync(path); }
+    catch (error) { if (error.code !== 'ENOENT') throw error; }
+    if (!info) {
+      governancePath(repo, rel);
+      try { mkdirSync(path); }
+      catch (error) { if (error.code !== 'EEXIST') throw error; }
+    }
+    const verified = governancePath(repo, rel, { allowMissing: false }), current = lstatSync(verified);
+    if (current.isSymbolicLink()) throw new Error(`governance path contains a symbolic link or junction: ${name}`);
+    if (!current.isDirectory()) throw new Error(`governance path parent is not a directory: ${name}`);
+    const physical = realpathSync(verified), physicalRel = relative(repositoryRoot(repo), physical);
+    if (isAbsolute(physicalRel) || physicalRel === '..' || physicalRel.startsWith(`..${sep}`)) {
+      throw new Error(`governance path escapes repository: ${name}`);
+    }
+  }
+  return governancePath(repo, name, { allowMissing: false });
+}
+
+function governedParent(repo, path) {
+  const root = repositoryRoot(repo), target = resolve(path);
+  revalidateGovernancePath(repo, target);
+  const parent = relative(root, dirname(target)).split(sep).join('/');
+  if (parent && parent !== '.') ensureGovernanceDirectory(repo, parent);
+  return target;
+}
+
+function atomicWrite(path, content, repo, beforeReplace) {
+  const target = governedParent(repo, path);
+  regularFile(revalidateGovernancePath(repo, target), true);
+  const temp = `${target}.${process.pid}.${randomUUID()}.tmp`;
+  revalidateGovernancePath(repo, temp);
+  let fd = null, created;
+  try {
+    fd = openSync(temp, 'wx');
+    created = fstatSync(fd, { bigint: true });
+    checkGovernedFile(repo, temp, created);
+    writeFileSync(fd, content);
+    fsyncSync(fd);
+    closeSync(fd); fd = null;
+    beforeReplace?.();
+    checkGovernedFile(repo, temp, created);
+    regularFile(revalidateGovernancePath(repo, target), true);
+    renameSync(temp, target);
+  } catch (error) {
+    if (fd !== null) { try { closeSync(fd); } catch {} }
+    if (created) {
+      try { checkGovernedFile(repo, temp, created); unlinkSync(temp); } catch {}
+    }
+    throw error;
+  }
+}
+
+function writeExclusiveGoverned(repo, name, content) {
+  const target = governedParent(repo, governancePath(repo, name));
+  revalidateGovernancePath(repo, target);
+  const fd = openSync(target, 'wx');
+  let created;
+  try {
+    created = fstatSync(fd, { bigint: true });
+    checkGovernedFile(repo, target, created);
+    writeFileSync(fd, content);
+  } catch (error) {
+    if (created) {
+      try { checkGovernedFile(repo, target, created); unlinkSync(target); } catch {}
+    }
+    throw error;
+  } finally {
+    closeSync(fd);
+  }
+}
+
+function writeJson(path, value, repo, beforeReplace) {
+  atomicWrite(path, `${JSON.stringify(value, null, 2)}\n`, repo, beforeReplace);
+}
+
+function parseJsonBytes(bytes, path) {
+  try {
+    return JSON.parse(bytes.toString('utf8'));
+  } catch (error) {
+    throw new Error(`cannot read valid JSON at ${path}: ${error.message}`);
+  }
 }
 
 function readJson(path) {
@@ -74,39 +220,126 @@ function readJson(path) {
   }
 }
 
+function readGovernedFile(repo, name) {
+  const path = governancePath(repo, name, { allowMissing: false });
+  const before = regularFile(path);
+  const fd = openSync(path, constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0) | (constants.O_NONBLOCK ?? 0));
+  try {
+    const opened = fstatSync(fd, { bigint: true });
+    if (!opened.isFile() || !sameFile(opened, before)) throw new Error(`governance file changed while opening: ${name}`);
+    checkGovernedFile(repo, path, opened);
+    const bytes = readFileSync(fd);
+    checkGovernedFile(repo, path, opened);
+    return bytes;
+  } finally {
+    closeSync(fd);
+  }
+}
+
 function genesisDir(repo) {
-  return join(repo, '.genesis');
+  return governancePath(repo, '.genesis');
 }
 
 function statePath(repo) {
-  return join(genesisDir(repo), 'project.json');
+  return governancePath(repo, '.genesis/project.json');
 }
 
-function loadState(repo) {
-  const path = statePath(repo);
-  if (!existsSync(path)) throw new Error(`no Genesis v2 state at ${path}; run init, adopt --write, or migrate --write`);
-  const state = readJson(path);
-  state.artifacts ||= [];
-  state.attempts ||= [];
-  state.authorizations ||= [];
-  state.experiments ||= [];
-  state.incidents ||= [];
+const loadedStateDefaults = new WeakMap();
+const loadedGateKinds = new WeakMap();
+
+function readStateBytes(repo) {
+  try { return readGovernedFile(repo, '.genesis/project.json'); }
+  catch (error) {
+    if (error.code === 'ENOENT') throw new Error(`no Genesis v2 state at ${statePath(repo)}; run init, adopt --write, or migrate --write`);
+    throw error;
+  }
+}
+
+function loadState(repo, bytes) {
+  const state = parseJsonBytes(bytes ?? readStateBytes(repo), join(repo, '.genesis/project.json'));
+  if (state.amendments != null && !Array.isArray(state.amendments)) throw new Error('invalid amendment ledger');
+  const defaults = {};
+  for (const name of ['artifacts', 'attempts', 'authorizations', 'experiments', 'incidents', 'amendments']) {
+    if (!state[name]) { defaults[name] = state[name]; state[name] = []; }
+  }
   validateState(state);
+  // Compatibility views retain legacy hash inputs; persistence restores inferred fields.
+  for (const task of state.tasks) for (const gate of task.gates) {
+    if (!gate.kind) { loadedGateKinds.set(gate, gate.kind); gate.kind = gate.command ? 'command' : 'review'; }
+  }
+  loadedStateDefaults.set(state, defaults);
   return state;
+}
+
+function persistedState(state) {
+  const result = JSON.parse(JSON.stringify(state, function(key, value) {
+    if (key === 'kind' && loadedGateKinds.has(this) && value === (this.command ? 'command' : 'review')) return loadedGateKinds.get(this);
+    return value;
+  }));
+  for (const [name, original] of Object.entries(loadedStateDefaults.get(state) || {})) {
+    if (Array.isArray(result[name]) && result[name].length === 0) {
+      if (original === undefined) delete result[name];
+      else result[name] = original;
+    }
+  }
+  return result;
+}
+
+function validateAmendmentLedger(state) {
+  const object = value => value && typeof value === 'object' && !Array.isArray(value);
+  const text = value => typeof value === 'string' && value.trim();
+  const sha = value => typeof value === 'string' && /^[a-f0-9]{64}$/.test(value);
+  const provenance = ['state_fingerprint', 'amendment_fingerprint', 'preview_fingerprint', 'before_contract', 'after_contract',
+    'before_contract_hash', 'after_contract_hash', 'before_plan_hash', 'after_plan_hash', 'spec_fingerprint', 'verifier', 'invalidated_plan_check', 'amendment_version'];
+  if (!Array.isArray(state.amendments ?? [])) throw new Error('invalid amendment ledger');
+  let previous = null, versioned = false;
+  const ids = new Set();
+  for (const record of state.amendments || []) {
+    if (!object(record) || typeof record.id !== 'string' || !SAFE_ID.test(record.id) || ids.has(record.id) ||
+      typeof record.task !== 'string' || !SAFE_ID.test(record.task) || !text(record.fingerprint) ||
+      !text(record.human) || !text(record.reason) || !text(record.at) || !Number.isFinite(Date.parse(record.at)) ||
+      record.previous_hash !== previous || !sha(record.hash)) throw new Error('invalid amendment ledger record');
+    const { hash, ...body } = record;
+    if (hash !== digest(body)) throw new Error(`amendment ledger integrity failure: ${record.id}`);
+    if (record.version === undefined) {
+      if (versioned || provenance.some(name => Object.hasOwn(record, name))) throw new Error('invalid legacy amendment ledger downgrade');
+    } else {
+      versioned = true;
+      if (record.version !== 1 || provenance.some(name => !Object.hasOwn(record, name)) || record.amendment_version !== 1 ||
+        !object(record.changes) || !Object.keys(record.changes).length || Object.keys(record.changes).some(name => !AMENDABLE_TASK_FIELDS.has(name)) ||
+        !object(record.before_contract) || !object(record.after_contract) || record.before_contract.id !== record.task || record.after_contract.id !== record.task ||
+        !['state_fingerprint', 'amendment_fingerprint', 'preview_fingerprint', 'before_contract_hash', 'after_contract_hash', 'before_plan_hash', 'after_plan_hash', 'spec_fingerprint'].every(name => sha(record[name])) ||
+        record.preview_fingerprint !== record.fingerprint ||
+        !object(record.verifier) || !sha(record.verifier.source) || !['node', 'platform', 'arch'].every(name => text(record.verifier[name])) ||
+        !['invalidated_plan_approval', 'invalidated_plan_check'].every(name => Object.hasOwn(record, name) && (record[name] === null || object(record[name])))) throw new Error('invalid amendment provenance record');
+      if (record.before_contract_hash !== digest(amendmentProjection(record.before_contract)) ||
+        record.after_contract_hash !== digest(amendmentProjection(record.after_contract))) throw new Error('amendment contract hash mismatch');
+      const declared = amendedTask(record.before_contract, record.changes);
+      for (const name of new Set([...Object.keys(record.before_contract), ...Object.keys(record.after_contract), ...Object.keys(record.changes)])) {
+        if (!isDeepStrictEqual(record.after_contract[name], Object.hasOwn(record.changes, name) ? declared[name] : record.before_contract[name])) throw new Error('amendment contract does not match recorded changes');
+      }
+      const expected = digest({ format: 'genesis.task-amend', version: record.amendment_version, state: record.state_fingerprint,
+        spec: record.spec_fingerprint, amendment: record.amendment_fingerprint, task: record.task, contract: record.after_contract, verifier: record.verifier });
+      if (expected !== record.preview_fingerprint) throw new Error('amendment preview provenance mismatch');
+    }
+    ids.add(record.id);
+    previous = hash;
+  }
 }
 
 function validateState(state) {
   if (state.schema_version !== SCHEMA_VERSION) throw new Error(`unsupported schema_version ${state.schema_version}`);
   if (!state.project?.name || !state.lifecycle || !Array.isArray(state.tasks)) throw new Error('project state is missing required fields');
   if (state.policy?.ponytail !== 'full') throw new Error('Ponytail full is required by project policy');
+  validateAmendmentLedger(state);
   if (state.workflow && (!WORKFLOWS.has(state.workflow.type) || !Array.isArray(state.artifacts))) throw new Error('invalid workflow state');
   const ids = new Set();
   for (const task of state.tasks) {
     if (!SAFE_ID.test(task.id) || ids.has(task.id)) throw new Error('duplicate or unsafe task id');
     ids.add(task.id);
     for (const gate of task.gates || []) {
-      gate.kind ||= gate.command ? 'command' : 'review';
-      if (!SAFE_ID.test(gate.id) || !['command', 'runtime', 'review'].includes(gate.kind) || (gate.id === 'independent-review' && gate.command) || (gate.kind === 'review' && gate.command)) throw new Error('invalid or executable review gate');
+      const kind = gate.kind || (gate.command ? 'command' : 'review');
+      if (!SAFE_ID.test(gate.id) || !['command', 'runtime', 'review'].includes(kind) || (gate.id === 'independent-review' && gate.command) || (kind === 'review' && gate.command)) throw new Error('invalid or executable review gate');
     }
     if (new Set((task.gates || []).map(g => g.id)).size !== (task.gates || []).length) throw new Error('duplicate gate id');
     if (!task.id || !TASK_STATES.has(task.state) || !RISK.has(task.risk) || !Array.isArray(task.gates)) {
@@ -130,6 +363,7 @@ function listFiles(root, { includeGenesis = false } = {}) {
   function walk(dir) {
     for (const name of readdirSync(dir).sort()) {
       if (ignored.has(name) || name.startsWith('.DS_Store')) continue;
+      if (dir === root && name === WRITER_LOCK) continue;
       if (!includeGenesis && name === '.genesis') continue;
       const path = join(dir, name);
       let stat;
@@ -155,6 +389,7 @@ function inputManifest(repo, extra = []) {
   const result = {};
   for (const name of [...new Set([...paths.filter(name => name !== '.genesis' && !name.startsWith('.genesis/')), ...extra])].sort()) {
     const path = safePath(repo, name);
+    if (relative(repo, path) === WRITER_LOCK) continue;
     let info;
     try { info = lstatSync(path); } catch { result[name] = 'missing'; continue; }
     if (info.isSymbolicLink()) {
@@ -216,19 +451,40 @@ function proofStatus(repo, state, task, gate) {
   } catch { return 'missing'; }
 }
 
+function writerLockPath(root) {
+  return join(root, WRITER_LOCK);
+}
+
 function withLock(repo, fn) {
-  const path = join(tmpdir(), `genesis-${digest(realpathSync(repo))}.lock`);
-  mkdirSync(dirname(path), { recursive: true });
+  const root = repositoryRoot(repo);
+  const identity = statSync(root, { bigint: true });
+  if (identity.ino === 0n) throw new Error('cannot determine physical repository identity');
+  const path = writerLockPath(root);
   const deadline = Date.now() + 5000;
   for (;;) {
+    const current = lstatSync(root, { bigint: true });
+    if (!current.isDirectory() || !sameFile(current, identity)) throw new Error('writer lock directory changed');
     try { writeFileSync(path, String(process.pid), { flag: 'wx' }); break; }
     catch (error) {
       if (error.code !== 'EEXIST') throw error;
+      regularFile(path, true);
       if (Date.now() >= deadline) throw new Error('repository writer is busy; use recover after an interrupted writer');
       Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 20);
     }
   }
-  try { return fn(); } finally { rmSync(path, { force: true }); }
+  const lock = regularFile(path);
+  lockedRepositories.set(resolve(repo), identity);
+  try {
+    repositoryRoot(repo);
+    return fn();
+  } finally {
+    lockedRepositories.delete(resolve(repo));
+    const current = lstatSync(root, { bigint: true });
+    if (!current.isDirectory() || !sameFile(current, identity)) throw new Error('writer lock directory changed during cleanup');
+    const entry = regularFile(path, true);
+    if (entry && !sameFile(entry, lock)) throw new Error('writer lock changed during cleanup');
+    if (entry) rmSync(path);
+  }
 }
 
 function readyTask(state, task) {
@@ -278,14 +534,24 @@ function checkScope(repo, task) {
   if (!task.scope?.length || !task.base_manifest) return;
   const current = inputManifest(repo, task.inputs);
   const changed = [...new Set([...Object.keys(current), ...Object.keys(task.base_manifest)])].filter(name => current[name] !== task.base_manifest[name]);
-  const outside = changed.filter(name => !task.scope.some(scope => name === scope || name.startsWith(scope.replace(/\/$/, '') + '/')));
+  const normalizeScopePath = scope => {
+    const parts = scope.split('/');
+    if (scope.startsWith('/') || /^[A-Za-z]:/.test(scope) || parts.includes('..')) return scope;
+    const normalized = parts.filter(part => part && part !== '.').join('/');
+    return normalized || scope;
+  };
+  const scopes = task.scope.map(normalizeScopePath);
+  const outside = changed.filter(name => {
+    const comparable = normalizeScopePath(name);
+    return !scopes.some(scope => comparable === scope || comparable.startsWith(scope.replace(/\/$/, '') + '/'));
+  });
   if (outside.length) throw new Error(`changes outside task scope: ${outside.join(', ')}`);
 }
 
 function gitInfo(repo) {
   try {
     const commit = execFileSync('git', ['rev-parse', 'HEAD'], { cwd: repo, encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'] }).trim();
-    const dirty = execFileSync('git', ['status', '--porcelain'], { cwd: repo, encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'] }).trim() !== '';
+    const dirty = execFileSync('git', ['status', '--porcelain', '--', `:(exclude,literal)${WRITER_LOCK}`], { cwd: repo, encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'] }).trim() !== '';
     return { commit, dirty };
   } catch {
     return { commit: null, dirty: null };
@@ -350,15 +616,26 @@ function redact(value, key = '') {
 }
 
 function trace(repo, event, data = {}) {
-  const path = join(genesisDir(repo), 'local', 'events.jsonl');
-  mkdirSync(dirname(path), { recursive: true });
-  appendFileSync(path, `${JSON.stringify({ at: now(), event, data: redact(data) })}\n`);
+  ensureGovernanceDirectory(repo, '.genesis/local');
+  const path = governancePath(repo, '.genesis/local/events.jsonl');
+  const previous = regularFile(path, true);
+  const flags = constants.O_WRONLY | constants.O_APPEND | (constants.O_NOFOLLOW ?? 0) | (constants.O_NONBLOCK ?? 0);
+  const fd = openSync(path, previous ? flags : flags | constants.O_CREAT | constants.O_EXCL);
+  try {
+    const opened = fstatSync(fd, { bigint: true });
+    if (!opened.isFile() || (previous && !sameFile(previous, opened))) throw new Error('governance trace changed while opening');
+    checkGovernedFile(repo, path, opened);
+    writeFileSync(fd, `${JSON.stringify({ at: now(), event, data: redact(data) })}\n`);
+  } finally {
+    closeSync(fd);
+  }
 }
 
 function recentTraces(repo, limit = 50) {
-  const path = join(genesisDir(repo), 'local', 'events.jsonl');
-  if (!existsSync(path)) return [];
-  return readFileSync(path, 'utf8').trim().split('\n').filter(Boolean).slice(-limit).map((line) => {
+  let bytes;
+  try { bytes = readGovernedFile(repo, '.genesis/local/events.jsonl'); }
+  catch (error) { if (error.code === 'ENOENT') return []; throw error; }
+  return bytes.toString('utf8').trim().split('\n').filter(Boolean).slice(-limit).map((line) => {
     try { return JSON.parse(line); } catch { return { at: null, event: 'invalid-trace', data: { line: redactText(line) } }; }
   });
 }
@@ -439,7 +716,7 @@ function newState(repo, options, mode, discovery = null) {
     tasks: [],
     learning_proposals: [],
     cleanup_proposals: [],
-    controls: [], attempts: [], authorizations: [], experiments: [], incidents: [],
+    controls: [], attempts: [], authorizations: [], experiments: [], incidents: [], amendments: [],
     discovery,
     checkpoint: null,
     legacy: null,
@@ -492,7 +769,7 @@ function specTemplate(state) {
 function startNewProduct(repo, state) {
   if (state.workflow) throw new Error('a workflow is already active');
   if (state.tasks.some((task) => task.id === 'SPEC-1')) throw new Error('task SPEC-1 already exists; cannot start specification workflow');
-  const path = join(repo, 'SPEC.md');
+  const path = governancePath(repo, 'SPEC.md');
   if (existsSync(path)) throw new Error(`${path} already exists; refusing to overwrite`);
   state.workflow = { type: 'new-product', started_at: now(), spec_check: null, plan_check: null, plan_approval: null };
   state.artifacts.push({ id: 'SPEC-1', type: 'specification', path: 'SPEC.md', status: 'draft', requirements: [], source_hash: null, approval: null });
@@ -505,18 +782,20 @@ function startNewProduct(repo, state) {
   };
   state.tasks.push(task);
   state.lifecycle = { phase: 'discovery', status: 'active', active_task: 'SPEC-1', blocker: null, next_action: task.next_action };
-  atomicWrite(path, specTemplate(state));
+  atomicWrite(path, specTemplate(state), repo);
 }
 
 function ensureLocalIgnore(repo) {
   const path = join(genesisDir(repo), 'local', '.gitignore');
-  atomicWrite(path, '*\n!.gitignore\n');
+  atomicWrite(path, '*\n!.gitignore\n', repo);
 }
 
 function saveState(repo, state, event, data = {}) {
   state.project.updated_at = now();
   validateState(state);
-  writeJson(statePath(repo), state);
+  for (const name of ['.genesis/project.json', '.genesis/local/.gitignore', '.genesis/local/events.jsonl',
+    '.genesis/KICKOFF.md', '.genesis/dashboard.html', ...(state.workflow ? ['.genesis/PLAN.md'] : [])]) regularFile(governancePath(repo, name), true);
+  writeJson(statePath(repo), persistedState(state), repo);
   ensureLocalIgnore(repo);
   trace(repo, event, data);
   renderKickoff(repo, state);
@@ -529,9 +808,8 @@ function seed(repo, options, mode, discovery = null) {
   const state = newState(repo, options, mode, discovery);
   const workflow = options.workflow === true ? null : options.workflow;
   if (workflow && !WORKFLOWS.has(workflow)) throw new Error(`unsupported workflow: ${workflow}`);
-  if (workflow && existsSync(join(repo, 'SPEC.md'))) throw new Error(`${join(repo, 'SPEC.md')} already exists; refusing to overwrite`);
-  mkdirSync(genesisDir(repo), { recursive: true });
   if (workflow) startNewProduct(repo, state);
+  ensureGovernanceDirectory(repo, '.genesis');
   saveState(repo, state, `project.${mode}`, { project: state.project.name });
   return state;
 }
@@ -547,26 +825,32 @@ function taskSummary(task, repo, state) {
 function specification(repo, state) {
   const artifact = state.artifacts?.find((item) => item.type === 'specification');
   if (!artifact) throw new Error('no specification workflow; run genesis spec start <repo>');
-  const path = join(repo, artifact.path);
-  if (!existsSync(path)) throw new Error(`missing specification artifact: ${artifact.path}`);
-  const text = readFileSync(path, 'utf8');
+  let bytes;
+  try { bytes = readGovernedFile(repo, artifact.path); }
+  catch (error) {
+    if (error.code === 'ENOENT') throw new Error(`missing specification artifact: ${artifact.path}`);
+    throw error;
+  }
+  const text = bytes.toString('utf8');
   const requirements = [...new Set([...text.matchAll(/^\s*-?\s*((?:FR|NFR|AC)-\d+)\s*:/gm)].map((match) => match[1]))].sort();
   const missing = SPEC_SECTIONS.filter((heading) => !new RegExp(`^## ${heading}$`, 'm').test(text));
   const placeholders = /\[(?:Describe|Who|State|List|What|Identify)/.test(text);
   const kinds = ['FR-', 'NFR-', 'AC-'].filter((prefix) => !requirements.some((id) => id.startsWith(prefix)));
   const problems = [...missing.map((heading) => `missing section: ${heading}`), ...kinds.map((prefix) => `missing requirement: ${prefix}*`)];
   if (placeholders) problems.push('unresolved template placeholders');
-  return { artifact, path, requirements, hash: fileHash(path), problems };
+  return { artifact, requirements, hash: createHash('sha256').update(bytes).digest('hex'), problems, bytes };
 }
 
-function specStatus(repo, state) {
+function specStatus(repo, state, { withBytes = false } = {}) {
   const spec = specification(repo, state);
   const effective_status = spec.artifact.approval?.source_hash === spec.hash ? spec.artifact.status : spec.artifact.approval ? 'stale' : spec.artifact.status;
-  return { id: spec.artifact.id, path: spec.artifact.path, status: effective_status, requirements: spec.requirements, problems: spec.problems, approval: spec.artifact.approval };
+  const result = { id: spec.artifact.id, path: spec.artifact.path, status: effective_status, requirements: spec.requirements,
+    problems: spec.problems, approval: spec.artifact.approval };
+  if (withBytes) result.bytes = spec.bytes;
+  return result;
 }
 
-function planProblems(repo, state) {
-  const spec = specStatus(repo, state);
+function planProblems(repo, state, spec = specStatus(repo, state)) {
   const tasks = state.tasks.filter((task) => task.id !== 'SPEC-1');
   const problems = [];
   if (spec.status !== 'approved') problems.push(`specification is ${spec.status}`);
@@ -576,7 +860,7 @@ function planProblems(repo, state) {
     if (!task.requirements?.length) problems.push(`${task.id} has no requirement references`);
     for (const id of task.requirements || []) {
       if (!known.has(id)) problems.push(`${task.id} references unknown requirement ${id}`);
-      else covered.add(id);
+      else if (task.state !== 'rejected') covered.add(id);
     }
     if (!task.gates.some((gate) => gate.command)) problems.push(`${task.id} has no executable gate`);
   }
@@ -619,7 +903,7 @@ function renderPlan(repo, state) {
       `- gates: ${task.gates.map((gate) => `${gate.id}: ${gate.command || gate.status}`).join(', ') || 'none'}`, `- next: ${task.next_action}`, '',
     ]) : ['- No implementation tasks yet.', '']),
   ];
-  atomicWrite(join(genesisDir(repo), 'PLAN.md'), `${lines.join('\n')}\n`);
+  atomicWrite(join(genesisDir(repo), 'PLAN.md'), `${lines.join('\n')}\n`, repo);
 }
 
 function renderKickoff(repo, state) {
@@ -654,7 +938,7 @@ function renderKickoff(repo, state) {
     'Keep going on authorized work: stop only for a Genesis gate, an unauthorized irreversible or outward action, or a real blocker. Look before asking the human for a fact. A build task ends at an opened pull request unless pushing is restricted.',
     'Reuse fresh gates with --reuse. Reconcile interrupted attempts before replaying commands. Report state → evidence → blocker → next action; checkpoint before stopping.', '',
   ];
-  atomicWrite(join(genesisDir(repo), 'KICKOFF.md'), lines.join('\n'));
+  atomicWrite(join(genesisDir(repo), 'KICKOFF.md'), lines.join('\n'), repo);
 }
 
 function html(value) {
@@ -668,7 +952,7 @@ function renderDashboard(repo, state) {
   const page = dashboardPage({ repo, state, tasks: state.tasks.map(task => taskSummary(task, repo, state)),
     traces: recentTraces(repo), hash: contentHash(repo), instruction: workflowInstruction(state),
     spec: state.workflow ? specStatus(repo, state) : null, plan: state.workflow ? planStatus(repo, state) : null, context });
-  atomicWrite(join(genesisDir(repo), 'dashboard.html'), page);
+  atomicWrite(join(genesisDir(repo), 'dashboard.html'), page, repo);
 }
 
 function runGraphizer(repo, options = []) {
@@ -965,20 +1249,326 @@ Hosts that speak MCP can mount the same questions as tools with \`genesis mcp .\
     return;
   }
   for (const name of selected) {
-    const path = join(repo, name);
+    const path = governancePath(repo, name);
     if (existsSync(path) && lstatSync(path).isSymbolicLink()) throw new Error(`refusing to replace symlink: ${name}`);
     const before = existsSync(path) ? readFileSync(path, 'utf8') : '';
-    if (!before.includes('<!-- genesis:start -->')) atomicWrite(path, `${before}${before && !before.endsWith('\n') ? '\n' : ''}${before ? '\n' : ''}${block}\n`);
+    if (!before.includes('<!-- genesis:start -->')) atomicWrite(path, `${before}${before && !before.endsWith('\n') ? '\n' : ''}${before ? '\n' : ''}${block}\n`, repo);
   }
   saveState(repo, state, 'agent.connected', { files: selected });
   console.log(`Connected Genesis instructions: ${selected.join(', ')}`);
 }
 
-function commandTask(parsed, raw) {
+const AMENDABLE_TASK_FIELDS = new Set(['scope', 'dependencies', 'requirements', 'scenarios', 'gates']);
+const AMENDMENT_FILE_FIELDS = new Set(['version', 'task', 'changes']);
+
+function parseAmendmentArgs(raw) {
+  const valued = new Set(['id', 'file', 'from', 'amendment', 'fingerprint', 'expect', 'human', 'reason']);
+  const boolean = new Set(['apply', 'write', 'dry-run', 'help']);
+  const options = {}, positional = [];
+  for (let i = 0; i < raw.length; i++) {
+    const arg = raw[i];
+    if (!arg.startsWith('-')) { positional.push(arg); continue; }
+    const name = arg.slice(2);
+    if (!arg.startsWith('--') || !valued.has(name) && !boolean.has(name)) throw new Error(`unknown task amend option: ${arg}`);
+    if (Object.hasOwn(options, name)) throw new Error(`repeated singleton task amend option: ${arg}`);
+    if (boolean.has(name)) options[name] = true;
+    else {
+      const value = raw[++i];
+      if (value === undefined || value.startsWith('--') || !value.trim()) throw new Error(`${arg} requires a value`);
+      options[name] = value;
+    }
+  }
+  for (const aliases of [['file', 'from', 'amendment'], ['fingerprint', 'expect'], ['apply', 'write']]) {
+    if (aliases.filter(name => options[name] !== undefined).length > 1) throw new Error(`mutually exclusive task amend options: ${aliases.join(', ')}`);
+  }
+  if (positional.length > (options.id ? 1 : 2)) throw new Error('unexpected task amend positional argument');
+  if (options['dry-run'] && (options.apply || options.write)) throw new Error('--dry-run cannot be combined with apply');
+  options.file ||= options.from || options.amendment;
+  options.fingerprint ||= options.expect;
+  options.apply ||= options.write === true;
+  if (!options.help) {
+    if (!options.file) throw new Error('task amend requires --from or --file JSON');
+    if (!(options.id || positional[1])) throw new Error('task amend requires --id');
+    if (options.apply) for (const name of ['fingerprint', 'human', 'reason']) requireText(options[name], `--${name}`);
+  }
+  return { options, positional };
+}
+
+function amendmentPath(repo, name) {
+  const parts = typeof name === 'string' ? name.split('/') : [];
+  if (!parts.length || !name.trim() || name.includes('\0') || name.includes('\\') || name.includes(':') ||
+    isAbsolute(name) || name.startsWith('/') || parts.includes('..') ||
+    parts.some(part => part !== '.' && (/[. ]$/.test(part) || /^(?:con|prn|aux|nul|com[1-9]|lpt[1-9])(?:\.|$)/i.test(part)))) throw new Error(`unsafe amendment repository path: ${name}`);
+  const root = realpathSync(repo), components = parts.filter(part => part && part !== '.');
+  let current = resolve(repo);
+  for (const [index, part] of components.entries()) {
+    current = join(current, part);
+    let info;
+    try { info = lstatSync(current); } catch (error) { if (error.code === 'ENOENT') break; throw error; }
+    // Reject redirected components before inspecting descendants or target contents.
+    if (info.isSymbolicLink()) throw new Error(`amendment path contains a symbolic link or junction: ${name}`);
+    const rel = relative(root, realpathSync(current));
+    if (isAbsolute(rel) || rel === '..' || rel.startsWith(`..${sep}`)) throw new Error(`amendment path escapes repository: ${name}`);
+    if (index < components.length - 1 && !info.isDirectory()) throw new Error(`amendment path parent is not a directory: ${name}`);
+  }
+  return resolve(repo, ...components);
+}
+
+function amendmentJson(bytes) {
+  const text = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true }).decode(bytes);
+  const string = /"(?:[^"\\\u0000-\u001f]|\\(?:["\\/bfnrt]|u[0-9a-fA-F]{4}))*"/y;
+  const number = /-?(?:0|[1-9]\d*)(?:\.\d+)?(?:[eE][+-]?\d+)?/y;
+  const forbidden = new Set(['__proto__', 'prototype', 'constructor']);
+  let at = 0;
+  const whitespace = () => { while (at < text.length && /[ \t\r\n]/.test(text[at])) at++; };
+  const token = pattern => { pattern.lastIndex = at; const match = pattern.exec(text); if (!match) throw new Error('malformed amendment JSON'); at = pattern.lastIndex; return match[0]; };
+  const expect = char => { whitespace(); if (text[at++] !== char) throw new Error('malformed amendment JSON'); };
+  function value(depth = 0, location = '$') {
+    if (depth > 64) throw new Error('amendment JSON nesting limit exceeded');
+    whitespace();
+    if (text[at] === '"') return JSON.parse(token(string));
+    if (text[at] === '{') {
+      at++; whitespace(); const result = {}, keys = new Set();
+      if (text[at] === '}') { at++; return result; }
+      for (;;) {
+        whitespace(); const key = JSON.parse(token(string));
+        const member = `${location}[${JSON.stringify(key)}]`;
+        if (forbidden.has(key)) throw new Error(`prototype-related amendment JSON member is forbidden at ${member}`);
+        if (keys.has(key)) throw new Error(`duplicate amendment JSON member at ${member}`);
+        keys.add(key); expect(':'); result[key] = value(depth + 1, member); whitespace();
+        if (text[at] === '}') { at++; return result; } expect(',');
+      }
+    }
+    if (text[at] === '[') {
+      at++; whitespace(); const result = [];
+      if (text[at] === ']') { at++; return result; }
+      for (;;) {
+        result.push(value(depth + 1, `${location}[${result.length}]`)); whitespace();
+        if (text[at] === ']') { at++; return result; } expect(',');
+      }
+    }
+    for (const [literal, result] of [['true', true], ['false', false], ['null', null]]) {
+      if (text.startsWith(literal, at)) { at += literal.length; return result; }
+    }
+    const result = Number(token(number));
+    if (!Number.isFinite(result)) throw new Error('non-finite amendment JSON number');
+    return result;
+  }
+  const result = value(); whitespace();
+  if (at !== text.length) throw new Error('trailing amendment JSON input');
+  return result;
+}
+
+function amendmentInput(repo, options, taskId) {
+  const file = options.file || options.amendment;
+  if (typeof file !== 'string' || !file.trim()) throw new Error('task amend requires --file JSON');
+  let name = file;
+  if (isAbsolute(file)) {
+    if (file.split(/[\\/]/).includes('..')) throw new Error(`unsafe amendment repository path: ${file}`);
+    const target = resolve(file), physical = repositoryRoot(repo);
+    const physicalRelative = relative(physical, target);
+    const withinPhysical = !isAbsolute(physicalRelative) && physicalRelative !== '..' && !physicalRelative.startsWith(`..${sep}`);
+    name = (withinPhysical ? physicalRelative : relative(resolve(repo), target)).split(sep).join('/');
+  }
+  const path = amendmentPath(repo, name);
+  if (!lstatSync(path).isFile()) throw new Error('amendment input must be a regular file');
+  const fd = openSync(path, 'r'), buffer = Buffer.alloc(65537);
+  let used = 0;
+  try {
+    const info = fstatSync(fd);
+    if (!info.isFile() || info.size > 65536) throw new Error('amendment input must be a regular file of at most 64 KiB');
+    while (used < buffer.length) {
+      const count = readSync(fd, buffer, used, buffer.length - used, null);
+      if (!count) break;
+      used += count;
+    }
+    if (used > 65536) throw new Error('amendment input exceeds 64 KiB');
+  } finally { closeSync(fd); }
+  const bytes = buffer.subarray(0, used), input = amendmentJson(bytes);
+  if (!input || typeof input !== 'object' || Array.isArray(input) || Object.keys(input).some(key => !AMENDMENT_FILE_FIELDS.has(key))) {
+    throw new Error('amendment JSON must contain only version, task and changes');
+  }
+  const version = input.version === undefined ? 1 : input.version;
+  if (version !== 1) throw new Error('unsupported amendment format version; expected 1');
+  if (input.task !== undefined ? typeof input.task !== 'string' || input.task !== taskId : input.version !== 1) throw new Error('amendment task does not match the requested task; versioned input may omit task');
+  if (!input.changes || typeof input.changes !== 'object' || Array.isArray(input.changes) || !Object.keys(input.changes).length) throw new Error('amendment changes must be a non-empty object');
+  const unknown = Object.keys(input.changes).filter(key => !AMENDABLE_TASK_FIELDS.has(key));
+  if (unknown.length) throw new Error(`amendment cannot modify governance or historical fields: ${unknown.join(', ')}`);
+  return { changes: input.changes, version, bytes };
+}
+
+function amendedTask(task, changes) {
+  const candidate = JSON.parse(JSON.stringify(task));
+  for (const name of ['scope', 'dependencies', 'inputs', 'environment', 'scenarios']) if (candidate[name] === undefined) candidate[name] = [];
+  for (const [key, value] of Object.entries(changes)) {
+    if (key === 'gates') {
+      if (!Array.isArray(value) || !value.length) throw new Error('amendment gates must be a non-empty array');
+      candidate.gates = value.map(gate => {
+        if (!gate || typeof gate !== 'object' || Array.isArray(gate)) throw new Error('amendment gate must be an object');
+        const allowed = new Set(['id', 'kind', 'command', 'mandatory', 'max_age']);
+        const unknown = Object.keys(gate).filter(name => !allowed.has(name));
+        if (unknown.length || typeof gate.id !== 'string' || typeof gate.command !== 'string' || typeof gate.mandatory !== 'undefined' && typeof gate.mandatory !== 'boolean' || (gate.kind === 'review' ? gate.command.trim() : !gate.command.trim())) throw new Error('amendment gates require only id, kind, command, mandatory and max_age');
+        if (gate.max_age !== undefined && (!Number.isSafeInteger(gate.max_age) || gate.max_age < 1)) throw new Error('amendment gate max_age must be a positive integer');
+        const kind = gate.kind === undefined ? 'command' : gate.kind;
+        if (!['command', 'runtime', 'review'].includes(kind) || (kind === 'review' && gate.id !== 'independent-review')) throw new Error('amendment review gates are reserved for independent-review');
+        return { id: gate.id, kind, command: gate.command, mandatory: gate.mandatory !== false, status: 'pending', evidence: null, ...(kind === 'runtime' ? { max_age: gate.max_age ?? 300 } : gate.max_age === undefined ? {} : { max_age: gate.max_age }) };
+      });
+    } else candidate[key] = value;
+  }
+  candidate.updated_at = task.updated_at;
+  return candidate;
+}
+
+function amendmentStringArray(value, name) {
+  if (!Array.isArray(value) || value.some(item => typeof item !== 'string' || !item.trim())) throw new Error(`amendment ${name} must be an array of non-empty strings`);
+}
+
+function validateAmendedTask(candidate, original = null) {
+  if (typeof candidate.outcome !== 'string' || !candidate.outcome.trim() || typeof candidate.next_action !== 'string' || !candidate.next_action.trim()) throw new Error('amendment outcome and next_action must be non-empty strings');
+  for (const name of ['scope', 'dependencies', 'requirements', 'inputs', 'environment']) amendmentStringArray(candidate[name], name);
+  for (const name of ['requirements', 'dependencies']) {
+    if (new Set(candidate[name]).size !== candidate[name].length) throw new Error('requirements and dependencies must not contain duplicates');
+  }
+  if (!Array.isArray(candidate.gates) || candidate.gates.some(gate =>
+    typeof gate.id !== 'string' || !SAFE_ID.test(gate.id) || !['command', 'runtime', 'review'].includes(gate.kind) ||
+    typeof gate.command !== 'string' || typeof gate.mandatory !== 'boolean' ||
+    (gate.kind === 'review' ? gate.command !== '' || gate.id !== 'independent-review' : !gate.command.trim()) ||
+    ((gate.max_age !== undefined || gate.kind === 'runtime') && (!Number.isSafeInteger(gate.max_age) || gate.max_age < 1)))) throw new Error('invalid amendment gate definition');
+  if (new Set(candidate.gates.map(gate => gate.id)).size !== candidate.gates.length) throw new Error('duplicate gate id');
+  if (!candidate.gates.some(gate => gate.command && gate.mandatory)) throw new Error('amendment requires a mandatory executable gate');
+  if (candidate.risk !== 'low' && !candidate.gates.some(gate => gate.id === 'independent-review' && gate.kind === 'review' && gate.mandatory)) throw new Error('amendment requires mandatory independent review for non-low risk');
+  const scenarioFields = ['id', 'actor', 'scope', 'environment', 'duration', 'observable', 'gate'];
+  const previousScenarios = new Map((Array.isArray(original?.scenarios) ? original.scenarios : [])
+    .filter(scenario => scenario && typeof scenario === 'object' && !Array.isArray(scenario) && typeof scenario.id === 'string')
+    .map(scenario => [scenario.id, scenario]));
+  if (!Array.isArray(candidate.scenarios) || candidate.scenarios.some(scenario => !scenario || typeof scenario !== 'object' || Array.isArray(scenario) ||
+    (!isDeepStrictEqual(previousScenarios.get(scenario.id), scenario) &&
+      (Object.keys(scenario).some(key => !scenarioFields.includes(key)) || !SAFE_ID.test(scenario.id))) ||
+    !scenarioFields.every(key => typeof scenario[key] === 'string' && scenario[key].trim()) ||
+    !candidate.gates.some(gate => gate.id === scenario.gate && gate.command && gate.mandatory))) throw new Error('amendment scenarios require complete fields and a mandatory executable gate');
+  if (new Set(candidate.scenarios.map(scenario => scenario.id)).size !== candidate.scenarios.length) throw new Error('duplicate scenario id');
+}
+
+function amendmentProjection(value) {
+  if (Array.isArray(value)) return value.map(amendmentProjection);
+  if (value && typeof value === 'object') return Object.fromEntries(Object.keys(value).sort().map(key => [key, amendmentProjection(value[key])]));
+  return value;
+}
+
+function amendmentFingerprint({ stateBytes, specBytes, amendmentBytes, taskId, contract, version, verifier }) {
+  const bytesHash = bytes => createHash('sha256').update(bytes).digest('hex');
+  return digest({ format: 'genesis.task-amend', version, state: bytesHash(stateBytes), spec: bytesHash(specBytes),
+    amendment: bytesHash(amendmentBytes), task: taskId, contract, verifier });
+}
+
+function amendmentPreview(repo, state, task, input, canonicalBytes) {
+  if (!state.workflow) throw new Error('task amendment requires a specification workflow');
+  if (state.lifecycle.phase !== 'planning') throw new Error('task amendment requires the planning phase');
+  if (state.lifecycle.active_task || state.tasks.some(item => item.state === 'active')) throw new Error('task amendment requires no active task');
+  if (runningAttempt(state) || state.experiments.some(experiment => experiment.status === 'running')) throw new Error('task amendment requires no running worker, gate or experiment');
+  if (state.authorizations.some(grant => grant.status === 'active')) throw new Error('task amendment requires no active execution authorization');
+  const spec = specStatus(repo, state, { withBytes: true });
+  if (spec.status !== 'approved') throw new Error('task amendment requires a currently approved unchanged specification');
+  if (task.id === 'SPEC-1' || state.artifacts.some(artifact => artifact.type === 'specification' && artifact.id === task.id)) throw new Error('only an unstarted implementation task may be amended');
+  const candidate = amendedTask(task, input.changes);
+  if (task.state !== 'queued' || task.base_manifest || state.attempts.some(attempt => attempt.task === task.id) ||
+    (state.controls || []).some(control => control.task === task.id) || task.gates.some(gate => gate.evidence || gate.status !== 'pending')) throw new Error('only an unstarted queued task may be amended');
+  if (candidate.state !== task.state || candidate.id !== task.id || candidate.created_at !== task.created_at || candidate.base_manifest !== task.base_manifest) throw new Error('amendment cannot change task identity, state or base manifest');
+  validateAmendedTask(candidate, task);
+  const priorReviews = task.gates.filter(gate => !gate.command);
+  const nextReviews = candidate.gates.filter(gate => !gate.command);
+  const definition = gate => JSON.stringify(Object.fromEntries(Object.entries(gate).filter(([key]) => key !== 'status' && key !== 'evidence').sort(([a], [b]) => a.localeCompare(b))));
+  if (priorReviews.some(gate => !nextReviews.some(next => definition(next) === definition(gate))) || (candidate.risk !== 'low' && !nextReviews.some(gate => gate.id === 'independent-review'))) throw new Error('amendment must preserve human-review gate definitions');
+  for (const path of [...(candidate.scope || []), ...(candidate.inputs || [])]) amendmentPath(repo, path);
+  const next = { ...state, tasks: state.tasks.map(item => item.id === task.id ? candidate : item) };
+  validateState(next);
+  for (const item of next.tasks.filter(item => item.id !== 'SPEC-1' && item.id !== task.id && !['done', 'rejected'].includes(item.state))) validateAmendedTask(amendedTask(item, {}), item);
+  const plan = planProblems(repo, next, spec);
+  if (plan.problems.length) throw new Error(`amended plan is incomplete; ${plan.problems.join(', ')}`);
+  const satisfiable = new Map();
+  function canFinish(item) {
+    if (item.state === 'done') return true;
+    if (item.state === 'rejected') return false;
+    if (!satisfiable.has(item.id)) satisfiable.set(item.id, (item.dependencies || []).every(id => canFinish(next.tasks.find(t => t.id === id))));
+    return satisfiable.get(item.id);
+  }
+  if (next.tasks.some(item => item.state !== 'rejected' && !canFinish(item))) throw new Error('amended plan has an unsatisfiable prerequisite in rejected state');
+  const planApproval = state.workflow?.plan_approval || null;
+  const specBytes = spec.bytes;
+  if (createHash('sha256').update(specBytes).digest('hex') !== spec.approval?.source_hash) throw new Error('task amendment requires a currently approved unchanged specification');
+  const rawTask = JSON.parse(canonicalBytes.toString('utf8')).tasks.find(item => item.id === task.id);
+  const effectiveNoop = isDeepStrictEqual(amendmentProjection(amendedTask(task, {})), amendmentProjection(candidate));
+  const persistedCandidate = effectiveNoop ? rawTask : { ...rawTask, ...Object.fromEntries(Object.keys(input.changes).map(name => [name, candidate[name]])) };
+  // Commit timestamps are not task contract fields and are assigned only after authorization.
+  const { updated_at, ...contract } = persistedCandidate;
+  const verifier = { source: fileHash(fileURLToPath(import.meta.url)), node: process.version, platform: process.platform, arch: process.arch };
+  const fingerprint = amendmentFingerprint({ stateBytes: canonicalBytes, specBytes, amendmentBytes: input.bytes,
+    taskId: task.id, contract, version: input.version,
+    verifier });
+  const { updated_at: priorUpdatedAt, ...priorContract } = rawTask;
+  const before = amendmentProjection(priorContract), after = amendmentProjection(contract);
+  const diff = Object.fromEntries([...AMENDABLE_TASK_FIELDS].filter(key => !isDeepStrictEqual(before[key], after[key])).map(key => [key, { before: before[key], after: after[key] }]));
+  const coverage = tasks => Object.fromEntries(spec.requirements.map(id => [id, tasks.filter(item => item.id !== 'SPEC-1' && item.state !== 'rejected' && item.requirements?.includes(id)).map(item => item.id)]));
+  const priorCoverage = coverage(state.tasks), nextCoverage = coverage(next.tasks);
+  return { candidate: persistedCandidate, fingerprint, planApproval, before, after, diff, effectiveNoop, spec,
+    audit: { state_fingerprint: createHash('sha256').update(canonicalBytes).digest('hex'), spec_fingerprint: createHash('sha256').update(specBytes).digest('hex'),
+      verifier, before_contract: priorContract, after_contract: contract },
+    contractHashes: { before: digest(before), after: digest(after) },
+    planHashes: { before: planHash(state), after: planHash({ ...state, tasks: state.tasks.map(item => item.id === task.id ? { ...persistedCandidate, gates: candidate.gates } : item) }) },
+    coverage: { before: priorCoverage, after: nextCoverage,
+      overlaps: { before: Object.fromEntries(Object.entries(priorCoverage).filter(([, ids]) => ids.length > 1)), after: Object.fromEntries(Object.entries(nextCoverage).filter(([, ids]) => ids.length > 1)) },
+      changes: Object.fromEntries(spec.requirements.filter(id => !isDeepStrictEqual(priorCoverage[id], nextCoverage[id])).map(id => [id, { before: priorCoverage[id], after: nextCoverage[id] }])) } };
+}
+
+function commandTaskAmend(repo, state, raw, nested, canonicalBytes) {
+  const taskId = nested.options.id === true || !nested.options.id ? nested.positional[1] : nested.options.id;
+  if (!taskId || !SAFE_ID.test(taskId)) throw new Error('task amend requires a safe task id');
+  const task = state.tasks.find(item => item.id === taskId);
+  if (!task) throw new Error(`unknown task: ${taskId}`);
+  const input = amendmentInput(repo, nested.options, taskId), { changes } = input;
+  const preview = amendmentPreview(repo, state, task, input, canonicalBytes);
+  const result = { dry_run: true, task: taskId, fingerprint: preview.fingerprint, changes, effective_noop: preview.effectiveNoop,
+    before: preview.before, after: preview.after, diff: preview.diff, contract_hashes: preview.contractHashes, plan_hashes: preview.planHashes, coverage: preview.coverage,
+    invalidates_plan_approval: !preview.effectiveNoop && Boolean(preview.planApproval), preserved: ['state', 'created_at', 'base_manifest', 'gates[].evidence', 'historical approvals', 'evidence references', 'internal governance fields'] };
+  const apply = nested.options.apply === true || nested.options.write === true;
+  if (!apply) { console.log(JSON.stringify(result, null, 2)); return; }
+  if (typeof nested.options.fingerprint !== 'string' || nested.options.fingerprint !== preview.fingerprint) throw new Error('preview fingerprint is required and does not match current canonical state');
+  const human = requireText(nested.options.human, '--human');
+  const reason = requireText(nested.options.reason, '--reason');
+  if (preview.effectiveNoop) { console.log(JSON.stringify({ applied: false, no_op: true, task: taskId, fingerprint: preview.fingerprint }, null, 2)); return; }
+  const record = { version: 1, id: `AM-${randomUUID()}`, task: taskId, fingerprint: preview.fingerprint, preview_fingerprint: preview.fingerprint,
+    changes, human, reason, at: now(), previous_hash: state.amendments.at(-1)?.hash || null, amendment_version: input.version,
+    amendment_fingerprint: createHash('sha256').update(input.bytes).digest('hex'), ...preview.audit,
+    before_contract_hash: preview.contractHashes.before, after_contract_hash: preview.contractHashes.after,
+    before_plan_hash: preview.planHashes.before, after_plan_hash: preview.planHashes.after,
+    invalidated_plan_approval: preview.planApproval, invalidated_plan_check: state.workflow?.plan_check || null };
+  record.hash = digest(record);
+  preview.candidate.updated_at = record.at;
+  // Validation uses normalized views; persist untouched historical records from the raw snapshot.
+  state = JSON.parse(canonicalBytes.toString('utf8'));
+  state.amendments ||= [];
+  state.tasks = state.tasks.map(item => item.id === taskId ? preview.candidate : item);
+  state.amendments.push(record);
+  state.workflow.plan_check = null;
+  state.workflow.plan_approval = null;
+  state.lifecycle = { ...state.lifecycle, phase: 'planning', active_task: null, next_action: 'Run genesis plan check, then obtain fresh human plan approval.' };
+  state.project.updated_at = record.at;
+  validateState(JSON.parse(JSON.stringify(state)));
+  // The canonical state and its amendment audit record share one atomic replacement. Do not render, index, checkpoint, enumerate sources, or run gates here.
+  writeJson(statePath(repo), state, repo, () => {
+    if (!readStateBytes(repo).equals(canonicalBytes)) throw new Error('canonical state changed before amendment replacement');
+    if (!readGovernedFile(repo, preview.spec.path).equals(preview.spec.bytes)) throw new Error('specification changed before amendment replacement');
+  });
+  console.log(JSON.stringify({ applied: true, task: taskId, fingerprint: preview.fingerprint, amendment: record.id }, null, 2));
+}
+
+function commandTask(parsed, raw, amendmentArgs) {
   const action = raw[1];
-  const nested = parseArgs(raw.slice(2));
+  const nested = amendmentArgs || parseArgs(raw.slice(2));
   const repo = resolve(nested.positional[0] || '.');
-  const state = loadState(repo);
+  const canonicalBytes = action === 'amend' ? readStateBytes(repo) : undefined;
+  const state = loadState(repo, canonicalBytes);
+  if (action === 'amend') return commandTaskAmend(repo, state, raw, nested, canonicalBytes);
   if (action === 'add') {
     const id = nested.options.id === true || !nested.options.id ? nested.positional[1] : nested.options.id;
     if (!id || !SAFE_ID.test(id) || state.tasks.some((task) => task.id === id)) throw new Error('task add requires a unique safe --id');
@@ -1115,9 +1705,8 @@ function requireText(value, name) {
 
 function saveProof(repo, proof) {
   proof.hash = digest(proof);
-  mkdirSync(join(genesisDir(repo), 'evidence'), { recursive: true });
   const path = `.genesis/evidence/${proof.task}-${proof.gate}-${proof.attempt}.json`;
-  writeFileSync(safePath(repo, path), `${JSON.stringify(proof, null, 2)}\n`, { flag: 'wx' });
+  writeExclusiveGoverned(repo, path, `${JSON.stringify(proof, null, 2)}\n`);
   return { path, hash: proof.hash, source_hash: proof.source_hash, config_hash: proof.config_hash, observed_at: proof.observed_at };
 }
 
@@ -1375,10 +1964,15 @@ function processAlive(pid) {
 }
 
 function commandRecover(parsed) {
-  const repo = resolve(parsed.positional[0] || '.'), lock = join(tmpdir(), `genesis-${digest(realpathSync(repo))}.lock`);
-  if (existsSync(lock)) {
-    const pid = Number(readFileSync(lock, 'utf8'));
-    if (!Number.isSafeInteger(pid) || processAlive(pid)) throw new Error('writer may still be alive; recovery will not steal its lock');
+  const repo = resolve(parsed.positional[0] || '.');
+  const root = repositoryRoot(repo);
+  const lock = writerLockPath(root);
+  const lockInfo = regularFile(lock, true);
+  if (lockInfo) {
+    const text = readGovernedFile(root, WRITER_LOCK).toString('utf8');
+    const pid = Number(text);
+    if (!/^[1-9]\d*$/.test(text) || !Number.isSafeInteger(pid) || processAlive(pid)) throw new Error('writer may still be alive; recovery will not steal its lock');
+    checkGovernedFile(root, lock, lockInfo);
     rmSync(lock);
   }
   withLock(repo, () => {
@@ -1574,8 +2168,8 @@ async function commandEvaluate(parsed) {
     withLock(repo, () => {
       const state = loadState(repo), index = state.experiments.findIndex(e => e.id === experiment.id);
       state.experiments[index] = experiment;
-      const path = `.genesis/evidence/${experiment.id}.json`; mkdirSync(join(genesisDir(repo), 'evidence'), { recursive: true });
-      writeFileSync(safePath(repo, path), JSON.stringify(experiment, null, 2) + '\n', { flag: 'wx' });
+      const path = `.genesis/evidence/${experiment.id}.json`;
+      writeExclusiveGoverned(repo, path, `${JSON.stringify(experiment, null, 2)}\n`);
       state.experiments[index] = { id: experiment.id, status: experiment.status, path, hash: experiment.hash };
       saveState(repo, state, 'evaluation.finished', { id: experiment.id, status: experiment.status });
     });
@@ -1694,6 +2288,8 @@ Usage:
       [--gate id:command] [--runtime id:command] [--runtime-max-age SECONDS] [--scenario JSON]
       [--scope PATH] [--input PATH] [--env NAME] [--depends TASK-ID] [--next TEXT]   list flags repeat
   genesis task set|complete <repo> --id ID
+  genesis task amend <repo> --id ID --from amendment.json [--dry-run | --apply --expect FP --human NAME --reason TEXT]
+      compatibility aliases: --file/--amendment for --from, --fingerprint for --expect, --write for --apply
       set: [--state blocked|failed] [--next TEXT] [--blocker TEXT] [--note TEXT] [--failure TEXT] [--limitation TEXT]
   genesis gate <repo> [task-id]
   genesis control approve <repo> [task-id] --gate ID --human NAME --reason TEXT
@@ -1716,6 +2312,12 @@ Usage:
 
 async function main(raw) {
   const command = raw[0];
+  if (command === 'task' && raw[1] === 'amend') {
+    const nested = parseAmendmentArgs(raw.slice(2));
+    if (nested.options.help) return printHelp();
+    const invoke = () => commandTask(null, raw, nested);
+    return nested.options.apply ? withLock(resolve(nested.positional[0] || '.'), invoke) : invoke();
+  }
   if (!command || command === 'help' || raw.includes('--help')) return printHelp();
   const parsed = parseArgs(raw.slice(1));
   if (command === 'gate') return commandGate(parsed);
